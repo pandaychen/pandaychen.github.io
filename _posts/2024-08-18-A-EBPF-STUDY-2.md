@@ -11,6 +11,8 @@ tags:
 ---
 
 ##  0x00    前言
+本文基于内核版本 `6.6.47` 进行讨论
+
 [上文](https://pandaychen.github.io/2024/01/15/A-EBPF-STUDY/#0x03--%E9%80%9A%E4%BF%A1%E5%86%85%E6%A0%B8%E6%80%81%E4%B8%8E%E7%94%A8%E6%88%B7%E6%80%81) 介绍了 ebpf 的内核态 / 用户态的通信示例，本文关注这几个问题：
 
 1.  为什么要使用 maps
@@ -31,6 +33,27 @@ BPF Map 是内核空间和用户空间之间用于数据交换、信息传递的
 ![ebpfworkflow](https://raw.githubusercontent.com/pandaychen/pandaychen.github.io/master/blog_img/ebpf/ebpfworkflow.png)
 
 ![map-1](https://raw.githubusercontent.com/pandaychen/pandaychen.github.io/master/blog_img/ebpf/ebpf-map-1.png)
+
+BPF Map 的内核-用户态通信全景如下图所示：
+
+```mermaid
+flowchart TB
+    subgraph Userspace ["用户空间"]
+        UserApp["用户态程序"]
+    end
+    subgraph KernelSpace ["内核空间"]
+        BPF1["BPF Program A\n(kprobe/tracepoint/XDP...)"]
+        BPF2["BPF Program B\n(tc/cgroup/socket...)"]
+        Map1["BPF Map 1\n(HASH/ARRAY/...)"]
+        Map2["BPF Map 2\n(RINGBUF/PERF_EVENT...)"]
+    end
+    UserApp -->|"bpf() syscall\n(fd-based CRUD)"| Map1
+    UserApp -->|"bpf() syscall\n(fd-based read)"| Map2
+    BPF1 -->|"bpf_map_lookup/update_elem()"| Map1
+    BPF2 -->|"bpf_map_lookup/update_elem()"| Map1
+    BPF1 -->|"bpf_ringbuf_output()\nbpf_perf_event_output()"| Map2
+    BPF1 -.->|"tail call via\nPROG_ARRAY"| BPF2
+```
 
 map 驻留在内存中，可以通过用户空间的文件描述符 `fd` 访问，可以在任意 BPF 程序以及用户空间应用之间共享。共享 map 的 BPF 程序不需要是相同的程序类型，单个 BPF 程序最多可以访问 `64` 个 map。map 有 per-CPU 以及 non-per-CPU 的通用 map，另外还有提供给特定辅助函数的非通用 map
 
@@ -58,7 +81,7 @@ map 驻留在内存中，可以通过用户空间的文件描述符 `fd` 访问�
 这里还有更多的分类，可 [参考](https://ebpf-docs.dylanreimerink.nl/linux/map-type/)
 
 ####	PERCPU 类型的 MAPS
-这里特别提一下，内核从 `4.10` 版本开始，提供了 PERCPU 类型的 MAP。顾名思义，这些 PERCPU 类型的 MAPS 由多个副本组成，主机上的每个逻辑 CPU 都有一个副本。例如，在 `CPU#0` 上下文中运行的程序将看到与在 `CPU#2` 上运行的程序不同的映射内容。由于此模式多个 CPU 永远不会读取或写入另一个 CPU 正在访问的内存，因此不会出现竞争条件，因此程序无需在自旋锁或原子指令等机制上浪费周期来同步访问，因此可以提高访问速度。PERCPU 类型 MAPS 常用场景如下：
+这里特别提一下，内核从 `4.6` 版本开始，提供了 PERCPU 类型的 MAP（`BPF_MAP_TYPE_PERCPU_HASH`、`BPF_MAP_TYPE_PERCPU_ARRAY`），LRU 变体（`BPF_MAP_TYPE_LRU_HASH`、`BPF_MAP_TYPE_LRU_PERCPU_HASH`）于 `4.10` 引入。顾名思义，这些 PERCPU 类型的 MAPS 由多个副本组成，主机上的每个逻辑 CPU 都有一个副本。例如，在 `CPU#0` 上下文中运行的程序将看到与在 `CPU#2` 上运行的程序不同的映射内容。由于此模式多个 CPU 永远不会读取或写入另一个 CPU 正在访问的内存，因此不会出现竞争条件，因此程序无需在自旋锁或原子指令等机制上浪费周期来同步访问，因此可以提高访问速度。PERCPU 类型 MAPS 常用场景如下：
 
 -	保存数据，不计入 eBPF 程序的堆栈限制（通用功能）
 -	临时缓冲区：由于 eBPF 程序在整个执行过程中（包括 tail calls）始终在同一逻辑 CPU 上执行，所以此类 MAPS 可用于在 tail calls 之间传输信息
@@ -69,18 +92,22 @@ map 驻留在内存中，可以通过用户空间的文件描述符 `fd` 访问�
 
 ####	定义
 
-每个 BPF Map 由四个值定义：类型、元素的最大个数、值大小 (Byte) 和键大小 (Byte)，在实际场景中常用的是基于 `SEC("maps")` 这个语法糖来做到声明即创建：
+每个 BPF Map 由四个值定义：类型、元素的最大个数、值大小 (Byte) 和键大小 (Byte)。BPF Map 的声明有两种风格，需要注意它们是**完全不同的机制**：
+
+**风格一：BTF-defined `SEC(".maps")`（推荐，内核 5.2+）**
 
 ```C
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);   // 类型
 	__uint(max_entries, 8192);         // 元素的最大个数
-	__type(key, pid_t);                // 键大小 (以字节为单位)
-	__type(value, u64);                // 值大小 (以字节为单位)
-} rb SEC(".maps");                     // SEC(".maps") 声明并创建了一个名为 rb 的 BPFMap
+	__type(key, pid_t);                // 键类型（libbpf 自动提取 BTF 类型信息）
+	__type(value, u64);                // 值类型
+} rb SEC(".maps");                     // 注意是 ".maps"（带点号）
 ```
 
-第二种定义方式：
+工作原理：libbpf 解析 ELF 中的 `.maps` section，借助 BTF 类型信息自动创建 map。支持 map-in-map、CO-RE 重定位、`bpf_map__set_*()` 动态配置等高级特性
+
+**风格二：Legacy `bpf_map_def SEC("maps")`（次推荐，仅旧代码兼容）**
 
 ```C
 struct bpf_map_def SEC("maps") my_bpf_map = {
@@ -92,49 +119,62 @@ struct bpf_map_def SEC("maps") my_bpf_map = {
 };
 ```
 
-关键点就是 `SEC("maps")`，即 ELF convention，它的工作原理如下描述：
+关于工作原理：早期的 [`bpf_load.c`](https://elixir.bootlin.com/linux/v4.15/source/samples/bpf/bpf_load.c) 扫描 ELF 中名为 `maps` 的 section（无点号），根据固定的 `bpf_map_def` 结构体字段创建 map。缺点是只记录 key/value 大小，不保留类型信息，不支持 map-in-map 等高级特性
 
-1.	声明 ELF Section 属性 `SEC("maps")`
-2.	内核代码 [`bpf_load.c`](https://elixir.bootlin.com/linux/v4.15/source/samples/bpf/bpf_load.c) 扫描目标文件中所有 Section 信息，它会扫描目标文件里定义的 Section，其中就有用来创建 BPF Map 的 `SEC("maps")`
+两种风格的对比：
 
-所有类型的 [定义](https://github.com/torvalds/linux/blob/v5.10/include/uapi/linux/bpf.h#L130)，需要注意类型对应的内核版本 or patch（开发）
+| 项目 | BTF-defined `SEC(".maps")` | Legacy `bpf_map_def SEC("maps")` |
+|------|---------------------------|--------------------------------|
+| 引入版本 | 内核 5.2+ / libbpf 0.x | 内核 3.18+ |
+| 类型信息 | 完整 BTF 类型（key/value 结构可追溯） | 仅 key_size/value_size 数值 |
+| 支持特性 | map-in-map、CO-RE、`bpf_map__set_*()` | 受限，不支持 map-in-map |
+| 推荐度 | **推荐**（新代码必须使用） | 次推荐（仅旧代码兼容） |
+
+实际开发中应统一使用 BTF-defined `SEC(".maps")` 风格
+
+所有类型的 [定义](https://github.com/torvalds/linux/blob/v6.6/include/uapi/linux/bpf.h)（基于内核 v6.6），需要注意类型对应的内核版本 or patch（开发）
 
 ```c
 enum bpf_map_type {
-    BPF_MAP_TYPE_UNSPEC,
-    BPF_MAP_TYPE_HASH,             // 一种哈希表
-    BPF_MAP_TYPE_ARRAY,            // 一种为快速查找速度而优化的数组类型 map 键值对，通常用于计数器
-    BPF_MAP_TYPE_PROG_ARRAY,       // 与 eBPF 程序相对应的一种文件描述符数组; 用于实现跳转表和处理特定（网络）包协议的子程序
-    BPF_MAP_TYPE_PERF_EVENT_ARRAY, // 存储指向 perf_event 数据结构的指针，用于读取和存储 perf 事件计数器
-    BPF_MAP_TYPE_PERCPU_HASH,      // 一种基于每个 CPU 的哈希表
-    BPF_MAP_TYPE_PERCPU_ARRAY,     // 一种基于每个 cpu 的数组，用于实现展现延迟的直方图
-    BPF_MAP_TYPE_STACK_TRACE,      // 存储堆栈跟踪信息
-    BPF_MAP_TYPE_CGROUP_ARRAY,     // 存储指向控制组的指针
-    BPF_MAP_TYPE_LRU_HASH,         // 一种只保留最近使用项的哈希表
-    BPF_MAP_TYPE_LRU_PERCPU_HASH,  // 一种基于每个 CPU 的哈希表，只保留最近使用项
-    BPF_MAP_TYPE_LPM_TRIE,         // 一个匹配最长前缀的字典树数据结构，适用于将 IP 地址匹配到一个范围
-    BPF_MAP_TYPE_ARRAY_OF_MAPS,    // 一种 map-in-map 数据结构
-    BPF_MAP_TYPE_HASH_OF_MAPS,     // 一种 map-in-map 数据结构
-    BPF_MAP_TYPE_DEVMAP,
-    BPF_MAP_TYPE_SOCKMAP,
-    BPF_MAP_TYPE_CPUMAP,
-    BPF_MAP_TYPE_XSKMAP,
-    BPF_MAP_TYPE_SOCKHASH,
-    BPF_MAP_TYPE_CGROUP_STORAGE,
-    BPF_MAP_TYPE_REUSEPORT_SOCKARRAY,
-    BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE,
-    BPF_MAP_TYPE_QUEUE,
-    BPF_MAP_TYPE_STACK,
-    BPF_MAP_TYPE_SK_STORAGE,
-    BPF_MAP_TYPE_DEVMAP_HASH,
-    BPF_MAP_TYPE_STRUCT_OPS,
-    BPF_MAP_TYPE_RINGBUF,          // 一种高性能字节形缓冲区
-    BPF_MAP_TYPE_INODE_STORAGE,
+    BPF_MAP_TYPE_UNSPEC,                /* 0 */
+    BPF_MAP_TYPE_HASH,                  /* 哈希表（3.19+） */
+    BPF_MAP_TYPE_ARRAY,                 /* 数组，O(1) 索引查找（3.19+） */
+    BPF_MAP_TYPE_PROG_ARRAY,            /* 存储 BPF 程序 fd，用于 tail call（4.2+） */
+    BPF_MAP_TYPE_PERF_EVENT_ARRAY,      /* per-CPU perf event 缓冲区（4.3+） */
+    BPF_MAP_TYPE_PERCPU_HASH,           /* per-CPU 哈希表，无锁（4.6+） */
+    BPF_MAP_TYPE_PERCPU_ARRAY,          /* per-CPU 数组，用于计数器/直方图（4.6+） */
+    BPF_MAP_TYPE_STACK_TRACE,           /* 存储调用栈信息（4.6+） */
+    BPF_MAP_TYPE_CGROUP_ARRAY,          /* 存储 cgroup fd（4.8+） */
+    BPF_MAP_TYPE_LRU_HASH,              /* 带 LRU 淘汰的哈希表（4.10+） */
+    BPF_MAP_TYPE_LRU_PERCPU_HASH,       /* per-CPU LRU 哈希表（4.10+） */
+    BPF_MAP_TYPE_LPM_TRIE,              /* 最长前缀匹配 trie（4.11+） */
+    BPF_MAP_TYPE_ARRAY_OF_MAPS,         /* map-in-map：外层 array（4.12+） */
+    BPF_MAP_TYPE_HASH_OF_MAPS,          /* map-in-map：外层 hash（4.12+） */
+    BPF_MAP_TYPE_DEVMAP,                /* XDP 设备重定向（4.14+） */
+    BPF_MAP_TYPE_SOCKMAP,               /* socket 重定向（4.14+） */
+    BPF_MAP_TYPE_CPUMAP,                /* XDP CPU 重定向（4.15+） */
+    BPF_MAP_TYPE_XSKMAP,                /* AF_XDP socket（4.18+） */
+    BPF_MAP_TYPE_SOCKHASH,              /* socket hash（4.18+） */
+    BPF_MAP_TYPE_CGROUP_STORAGE,        /* cgroup local storage（4.19+，已废弃） */
+    BPF_MAP_TYPE_REUSEPORT_SOCKARRAY,   /* SO_REUSEPORT socket 选择（4.19+） */
+    BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE, /* per-CPU cgroup storage（4.20+，已废弃） */
+    BPF_MAP_TYPE_QUEUE,                 /* FIFO 队列（4.20+） */
+    BPF_MAP_TYPE_STACK,                 /* LIFO 栈（4.20+） */
+    BPF_MAP_TYPE_SK_STORAGE,            /* per-socket 存储（5.2+） */
+    BPF_MAP_TYPE_DEVMAP_HASH,           /* hash 版设备重定向（5.4+） */
+    BPF_MAP_TYPE_STRUCT_OPS,            /* 结构体操作注册（5.6+） */
+    BPF_MAP_TYPE_RINGBUF,               /* 共享环形缓冲区 MPSC（5.8+） */
+    BPF_MAP_TYPE_INODE_STORAGE,         /* per-inode 存储（5.10+） */
+    BPF_MAP_TYPE_TASK_STORAGE,          /* per-task 存储（5.11+） */
+    BPF_MAP_TYPE_BLOOM_FILTER,          /* 布隆过滤器，概率性成员查询（5.16+） */
+    BPF_MAP_TYPE_USER_RINGBUF,          /* 用户态→内核态的环形缓冲区（6.1+） */
+    BPF_MAP_TYPE_CGRP_STORAGE,          /* per-cgroup 存储（6.2+） */
+    BPF_MAP_TYPE_ARENA,                 /* 用户态/内核态共享内存区域（6.9+） */
 };
 ```
 
 ####    Hash Maps
-内核代码在 [kernel/bpf/hashtab.c](https://github.com/torvalds/linux/blob/v5.8/kernel/bpf/hashtab.c)
+内核代码在 [kernel/bpf/hashtab.c](https://github.com/torvalds/linux/blob/v6.6/kernel/bpf/hashtab.c)
 ```bash
 BPF_MAP_TYPE_HASH
 BPF_MAP_TYPE_PERCPU_HASH
@@ -147,8 +187,26 @@ BPF_MAP_TYPE_HASH_OF_MAPS
 -   key 的长度没有限制
 -   给定 key 查找 value 时，内部通过哈希实现，而非数组索引，此机制 key/value 是可删除的；作为对比，Array 类型的 map 中，key/value 是不可删除的（但用空值覆盖掉 value ，可实现删除效果）。原因其实也很简单：哈希表是链表，可以删除链表中的元素；array 是内存空间连续的数组，即使某个 `index` 处的 value 不用了，这段内存区域会被保留，不可能将其释放
 
-####    PERCPU VS NONE-PERCPU
-NONE-PERCPU 是 global 的，只有一个实例；PERCPU 是 cpu-local 的，每个 CPU 上都有一个 map 实例；多核并发访问时，global map 需要加锁；per-cpu map 无需加锁，每个核上的程序访问 local-cpu 上的 map
+####    PERCPU VS NON-PERCPU
+NON-PERCPU 是 global 的，只有一个实例；PERCPU 是 cpu-local 的，每个 CPU 上都有一个 map 实例；多核并发访问时，global map 需要加锁；per-cpu map 无需加锁，每个核上的程序访问 local-cpu 上的 map
+
+```mermaid
+flowchart LR
+    subgraph NonPercpu ["NON-PERCPU Map（共享）"]
+        CPU0_NP["CPU 0"] -->|"spinlock"| SharedMem["共享 value 内存"]
+        CPU1_NP["CPU 1"] -->|"spinlock"| SharedMem
+        CPUn_NP["CPU n"] -->|"spinlock"| SharedMem
+    end
+    subgraph Percpu ["PERCPU Map（隔离）"]
+        CPU0_P["CPU 0"] --> Mem0["CPU 0 value 副本"]
+        CPU1_P["CPU 1"] --> Mem1["CPU 1 value 副本"]
+        CPUn_P["CPU n"] --> Memn["CPU n value 副本"]
+    end
+    UserRead["用户态读取"] -->|"读单份"| SharedMem
+    UserReadP["用户态读取"] -->|"读取所有 CPU 副本\n需自行汇总"| Mem0
+    UserReadP --> Mem1
+    UserReadP --> Memn
+```
 
 ####    Array Maps
 以 `BPF_MAP_TYPE_ARRAY` 为例，key 就是数组中的索引（index），因此 key 一定是整形，也无需对 key 进行哈希
@@ -168,6 +226,16 @@ NONE-PERCPU 是 global 的，只有一个实例；PERCPU 是 cpu-local 的，每
 -   `BPF_MAP_TYPE_STACK_TRACE`
 -   `BPF_MAP_TYPE_STACK`
 -   `BPF_MAP_TYPE_RINGBUF`
+
+####    Storage Maps（per-object 存储）
+-   `BPF_MAP_TYPE_SK_STORAGE`：per-socket 存储（5.2+）
+-   `BPF_MAP_TYPE_INODE_STORAGE`：per-inode 存储（5.10+）
+-   `BPF_MAP_TYPE_TASK_STORAGE`：per-task 存储（5.11+），可关联到 `struct task_struct`，适合进程级别的数据追踪
+-   `BPF_MAP_TYPE_CGRP_STORAGE`：per-cgroup 存储（6.2+）
+
+####    特殊用途 Maps（6.6 新增）
+-   `BPF_MAP_TYPE_BLOOM_FILTER`（5.16+）：布隆过滤器，仅支持 `lookup`（概率性成员查询），不支持 `get_next_key`。适合 allowlist/denylist 预过滤场景，可在 O(k) 时间复杂度内判断元素是否 "可能存在"
+-   `BPF_MAP_TYPE_USER_RINGBUF`（6.1+）：与 `RINGBUF` 相反的方向，用于用户态向内核态高效传递数据
 
 ####    Socket Maps
 -   `BPF_MAP_TYPE_SOCKMAP`
@@ -240,7 +308,7 @@ int bpf_update_elem(int fd, const void* key, const void* value, uint64_t flags)
 | `BPF_EXIST` | 更新一个已经存在的元素 |
 
 ####   bpf_delete_elem
-`bpf_delete_elem`用于在`fd`指向的映射汇总删除键为`key`的元素
+`bpf_delete_elem`用于在`fd`指向的映射中删除键为`key`的元素
 
 ```C
 int bpf_delete_elem(int fd, const void* key)
@@ -284,11 +352,55 @@ long bpf_map_delete_elem(struct bpf_map *map, const void *key)
 2、用户态libbpf（user space）
 
 ```C
-// https://elixir.bootlin.com/linux/v4.19.261/source/tools/lib/bpf/bpf.c#L299
+// https://elixir.bootlin.com/linux/v6.6/source/tools/lib/bpf/bpf.c
 int bpf_map_lookup_elem(int fd, const void *key, void *value)
 int bpf_map_update_elem(int fd, const void *key, const void *value,	__u64 flags)
 int bpf_map_delete_elem(int fd, const void *key)
 ```
+
+####    Batch 操作（内核 5.6+）
+
+内核 5.6 引入了 Map 的批量操作 syscall 命令，可在单次系统调用中处理多个 key，显著减少 syscall 开销，适合用户态批量读写场景：
+
+| 命令 | 功能 |
+|------|------|
+| `BPF_MAP_LOOKUP_BATCH` | 批量查询，一次返回多个 key-value 对 |
+| `BPF_MAP_UPDATE_BATCH` | 批量更新/插入多个 key-value 对 |
+| `BPF_MAP_DELETE_BATCH` | 批量删除多个 key |
+| `BPF_MAP_LOOKUP_AND_DELETE_BATCH` | 批量查询并删除（原子操作，常用于 drain map） |
+
+libbpf 对应的用户态 API：
+
+```C
+int bpf_map_lookup_batch(int fd, void *in_batch, void *out_batch,
+                         void *keys, void *values, __u32 *count,
+                         const struct bpf_map_batch_opts *opts);
+int bpf_map_update_batch(int fd, void *keys, void *values, __u32 *count,
+                         const struct bpf_map_batch_opts *opts);
+int bpf_map_delete_batch(int fd, void *keys, __u32 *count,
+                         const struct bpf_map_batch_opts *opts);
+int bpf_map_lookup_and_delete_batch(int fd, void *in_batch, void *out_batch,
+                                    void *keys, void *values, __u32 *count,
+                                    const struct bpf_map_batch_opts *opts);
+```
+
+> `BPF_MAP_LOOKUP_AND_DELETE_BATCH` 特别适合 "采集后清零" 场景（如周期性读取统计计数器后清空），避免了 lookup + delete 之间的竞态窗口
+
+####    内核态 Map 遍历：bpf_for_each_map_elem()（内核 5.13+）
+
+内核 5.13 引入了 `bpf_for_each_map_elem()` helper，允许在 BPF 程序内部直接遍历 map 的所有元素，无需逐个 lookup：
+
+```c
+long bpf_for_each_map_elem(struct bpf_map *map,
+                           void *callback_fn,
+                           void *callback_ctx,
+                           u64 flags);
+```
+
+-   `callback_fn` 是一个 BPF 子函数，对每个元素调用一次，签名为 `long (*callback_fn)(struct bpf_map *map, const void *key, void *value, void *ctx)`
+-   回调返回 `0` 继续遍历，返回 `1` 停止遍历
+-   支持 `HASH`、`PERCPU_HASH`、`LRU_HASH`、`LRU_PERCPU_HASH`、`ARRAY`、`PERCPU_ARRAY` 类型
+-   适用于需要在内核态聚合 map 数据的场景（如定期汇总统计后清零）
 
 ##  0x04    典型用法介绍
 本小节主要参考 [BPF 进阶笔记（二）：BPF Map 类型详解：使用场景、程序示例](https://arthurchiao.art/blog/bpf-advanced-notes-2-zh/) 一文
@@ -306,7 +418,7 @@ int bpf_map_delete_elem(int fd, const void *key)
 
 ![kprobe-sharing-data](https://raw.githubusercontent.com/pandaychen/pandaychen.github.io/refs/heads/master/blog_img/ebpf/kprobe/kprobe-sharing-data.png)
 
-示例 1：内核源码的 bpf 示例 [sockex2_kern.c](https://elixir.bootlin.com/linux/v4.15/source/samples/bpf/sockex2_kern.c)，将内核态数据传递到用户态
+示例 1：内核源码的 bpf 示例 [sockex2_kern.c](https://elixir.bootlin.com/linux/v6.6/source/samples/bpf/sockex2_kern.c)，将内核态数据传递到用户态
 
 ```cpp
 struct pair {
@@ -324,7 +436,7 @@ struct {
 SEC("socket2")
 int bpf_prog2(struct __sk_buff *skb)
 {
-    // 解包：https://elixir.bootlin.com/linux/v4.15/source/samples/bpf/sockex2_kern.c#L99
+    // 解包：https://elixir.bootlin.com/linux/v6.6/source/samples/bpf/sockex2_kern.c
     flow_dissector(skb, &flow);
 
     key = flow.dst; // 目的 IP 地址
@@ -340,7 +452,7 @@ int bpf_prog2(struct __sk_buff *skb)
 }
 ```
 
-内核态代码的作用是，用 BPF 程序过滤网络设备上的包，统计包数和字节数， 并以目的 IP 地址为 key 将统计信息写到 `BPF_MAP_TYPE_HASH`，用户态如何读取呢？参考 [sockex2_user.c](https://elixir.bootlin.com/linux/v4.15/source/samples/bpf/sockex2_user.c)
+内核态代码的作用是，用 BPF 程序过滤网络设备上的包，统计包数和字节数， 并以目的 IP 地址为 key 将统计信息写到 `BPF_MAP_TYPE_HASH`，用户态如何读取呢？参考 [sockex2_user.c](https://elixir.bootlin.com/linux/v6.6/source/samples/bpf/sockex2_user.c)
 
 ```cpp
 #include <stdio.h>
@@ -407,8 +519,7 @@ typedef char stringkey[64];
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 128);
-    //__type(key, stringkey);
-    stringkey* key;         //这两种方式都可以
+    __type(key, stringkey);
     __type(value, u64);
 } execve_counter SEC(".maps");
 
@@ -520,7 +631,7 @@ int bpf_prog1(struct __sk_buff *skb)
 }
 ```
 
-####    BPF_MAP_TYPE_PROG_ARRAY
+####    BPF_MAP_TYPE_PROG_ARRAY（重要）
 `BPF_MAP_TYPE_PROG_ARRAY`，程序数组，尾调用 `bpf_tail_call()` 时会用到。示例代码：根据协议类型尾调用到下一层 parser，代码 [samples/bpf/sockex3.c](https://android.googlesource.com/kernel/msm/+/refs/tags/android-10.0.0_r0.87/samples/bpf/sockex3_kern.c)
 
 使用场景：
@@ -531,8 +642,25 @@ int bpf_prog1(struct __sk_buff *skb)
 -   key：任意整形（因为要作为 array index），具体表示什么由使用者设计（例如表示协议类型 proto）
 -   value：BPF 程序的文件描述符（fd）
 
+Tail Call 的执行流程：
+
+```mermaid
+flowchart TD
+    Entry["BPF Program\n(入口程序)"] --> Parse["解析协议类型\nproto = parse_header()"]
+    Parse --> TailCall["bpf_tail_call(ctx, prog_array, proto)"]
+    TailCall --> Check{"prog_array[proto]\n存在?"}
+    Check -->|Yes| Jump["跳转到目标 BPF 程序\n（复用相同 ctx，栈帧替换）"]
+    Check -->|No| Fallback["继续执行当前程序\n（tail call 失败不报错）"]
+    Jump --> SubProg["目标 BPF 程序执行"]
+    SubProg --> SubTail{"可继续 tail call?\n（最多 33 层）"}
+    SubTail -->|Yes| TailCall2["bpf_tail_call(ctx, prog_array, next)"]
+    SubTail -->|No| Done["返回"]
+```
+
+> 注意：tail call 最大嵌套深度为 `MAX_TAIL_CALL_CNT`（33），超过后 tail call 静默失败并继续执行当前程序后续代码
+
 ####    BPF_MAP_TYPE_PERF_EVENT_ARRAY
-`BPF_MAP_TYPE_PERF_EVENT_ARRAY` 常用于保存 tracing 结果。示例代码：保存 perf event，代码 [samples/bpf/trace_output_kern.c]()
+`BPF_MAP_TYPE_PERF_EVENT_ARRAY` 常用于保存 tracing 结果。示例代码：保存 perf event，代码 [samples/bpf/trace_output_kern.c](https://elixir.bootlin.com/linux/v6.6/source/samples/bpf/trace_output_kern.c)
 
 ```C
 struct bpf_map_def SEC("maps") my_map = {
@@ -553,7 +681,7 @@ int bpf_prog1(struct pt_regs *ctx)
     data.pid = bpf_get_current_pid_tgid();
     data.cookie = 0x12345678;
 
-    bpf_perf_event_output(ctx, &my_map, 0, &data, sizeof(data));
+    bpf_perf_event_output(ctx, &my_map, BPF_F_CURRENT_CPU, &data, sizeof(data));
 
     return 0;
 }
@@ -562,15 +690,27 @@ int bpf_prog1(struct pt_regs *ctx)
 ####    HASH MAP：复合结构
 `BPF_MAP_TYPE_HASH_OF_MAPS`、`BPF_MAP_TYPE_ARRAY_OF_MAPS` 等
 
+```mermaid
+flowchart TD
+    OuterMap["外层 Map\n(HASH_OF_MAPS / ARRAY_OF_MAPS)"]
+    OuterMap -->|"key=0 → fd"| InnerMap0["内层 Map 0\n(HASH / ARRAY)"]
+    OuterMap -->|"key=1 → fd"| InnerMap1["内层 Map 1\n(HASH / ARRAY)"]
+    OuterMap -->|"key=n → fd"| InnerMapN["内层 Map n\n(HASH / ARRAY)"]
+    InnerMap0 -->|"k/v pairs"| Data0["实际数据"]
+    InnerMap1 -->|"k/v pairs"| Data1["实际数据"]
+    Replace["运行时原子替换"] -.->|"bpf_map_update_elem\n(outer, key, &new_inner_fd)"| InnerMap1
+```
+
 使用场景：
 
--   map-in-map，values 是指向内层 map 的 fd。只支持两层 map。 two levels of map，也就是一层 map 嵌套另一层 map
--   `BPF_MAP_TYPE_PROG_ARRAY` 类型的 BPF 程序不支持 map-in-map 功能 ，因为这会使 tail call 的 verification 更加困难
+-   map-in-map，values 是指向内层 map 的 fd。只支持两层 map（two levels of map），也就是一层 map 嵌套另一层 map
+-   核心优势：可以在运行时**原子替换**整个内层 map，实现无锁的配置热更新
+-   `BPF_MAP_TYPE_PROG_ARRAY` 类型的 BPF 程序不支持 map-in-map 功能，因为这会使 tail call 的 verification 更加困难
 
 参考代码：
 
--   [samples/bpf/map_perf_test_kern.c]()
--   [samples/bpf/test_map_in_map_kern.c]()
+-   [samples/bpf/map_perf_test_kern.c](https://elixir.bootlin.com/linux/v6.6/source/samples/bpf/map_perf_test_kern.c)
+-   [samples/bpf/test_map_in_map_kern.c](https://elixir.bootlin.com/linux/v6.6/source/samples/bpf/test_map_in_map_kern.c)
 
 ####    BPF_MAP_TYPE_CGROUP_ARRAY
 在用户空间存放 cgroup fds，用来检查给定的 `skb` 是否与 `cgroup_array[index]` 指向的 cgroup 关联，使用场景如下：
@@ -578,7 +718,7 @@ int bpf_prog1(struct pt_regs *ctx)
 -   cgroup 级别的包过滤（拒绝 / 放行）
 -   cgroup 级别的进程过滤（权限控制等）
 
-1、Pin & update pinned cgroup array，参考代码 [samples/bpf/test_cgrp2_array_pin.c]()，将 cgroupv2 array pin 到 BPFFS，更新 pinned cgroupv2 array
+1、Pin & update pinned cgroup array，参考代码 [samples/bpf/test_cgrp2_array_pin.c](https://elixir.bootlin.com/linux/v6.6/source/samples/bpf/test_cgrp2_array_pin.c)，将 cgroupv2 array pin 到 BPFFS，更新 pinned cgroupv2 array
 
 ```C
 // samples/bpf/test_cgrp2_array_pin.c
@@ -596,7 +736,7 @@ if (create_array) {
 }
 ```
 
-2、CGroup 级别的包过滤，代码 [samples/bpf/test_cgrp2_tc_kern.c]()，核心是调用 `bpf_skb_under_cgroup()` 判断 `skb` 是否在给定 cgroup 中
+2、CGroup 级别的包过滤，代码 [samples/bpf/test_cgrp2_tc_kern.c](https://elixir.bootlin.com/linux/v6.6/source/samples/bpf/test_cgrp2_tc_kern.c)，核心是调用 `bpf_skb_under_cgroup()` 判断 `skb` 是否在给定 cgroup 中
 
 ```C
 // samples/bpf/test_cgrp2_tc_kern.c
@@ -620,7 +760,7 @@ int handle_egress(struct __sk_buff *skb)
 }
 ```
 
-3、判断进程是否在给定 cgroup 中：[samples/bpf/test_current_task_under_cgroup_kern.c]()，代码通过调用 `bpf_current_task_under_cgroup()` 判断当前进程是否在给定 cgroup 中：
+3、判断进程是否在给定 cgroup 中：[samples/bpf/test_current_task_under_cgroup_kern.c](https://elixir.bootlin.com/linux/v6.6/source/samples/bpf/test_current_task_under_cgroup_kern.c)，代码通过调用 `bpf_current_task_under_cgroup()` 判断当前进程是否在给定 cgroup 中：
 
 ```C
 struct bpf_map_def SEC("maps") cgroup_map = {
@@ -647,7 +787,7 @@ int bpf_prog1(struct pt_regs *ctx)
 使用场景：
 -   存储 profiling 信息
     -   在内核中获取 stack id，用它作为 key 更新另一个 map。例如通过对指定的 stack traces 进行 profiling，统计它们的出现次数，或者将 stack trace 信息与当前 pid 关联起来
-    -   参考代码 [samples/bpf/offwaketime_kern.c]()，打印调用栈
+    -   参考代码 [samples/bpf/offwaketime_kern.c](https://elixir.bootlin.com/linux/v6.6/source/samples/bpf/offwaketime_kern.c)，打印调用栈
 
 ####    BPF_MAP_TYPE_RINGBUF（重要）
 BPF perf buffer（perfbuf）是目前这一过程的事实标准，但它存在一些问题，例如 浪费内存（因为其 per-CPU 设计）、事件顺序无法保证等。作为改进，内核 5.8 引入另一个新的 BPF 数据结构 ring buffer，相比 perf buffer，它内存效率更高、保证事件顺序，性能也不输前者；在使用上，既提供了与 perf buffer 类似的 API ，以方便用户迁移；又提供了一套新的 `reserve`/`commit` API（先预留再提交），以实现更高性能
@@ -874,19 +1014,19 @@ cleanup:
 
 -   Perf events：BPF 程序将数据存储在 `mmap()` 共享内存中，用户空间程序可以访问。
 
-参考代码 [samples/bpf/trace_output]()，trace `write()` 系统调用
+参考代码 [samples/bpf/trace_output](https://elixir.bootlin.com/linux/v6.6/source/samples/bpf/trace_output_user.c)，trace `write()` 系统调用
 -   非固定大小数据（不适合 map）
 -   无需与其他 BPF 程序共享数据
 
 ####    BPF_MAP_TYPE_SOCKMAP
-主要用于 socket redirection：将 `sockets` 信息插入到 map，后面执行到 `bpf_sockmap_redirect()` 时，用 map 里的信息触发重定向（socket redirection）
+主要用于 socket redirection：将 `sockets` 信息插入到 map，后面执行到 `bpf_sk_redirect_map()`（stream parser 场景）或 `bpf_msg_redirect_map()`（msg parser 场景）时，用 map 里的信息触发重定向（socket redirection）
 
 ####    BPF_MAP_TYPE_SK_STORAGE
 使用场景：
 
 -   per-socket 存储空间
 
-示例，代码 [samples/bpf/tcp_dumpstats_kern.c]()，在内核定期 dump socket 详情
+示例，代码 [samples/bpf/tcp_dumpstats_kern.c](https://elixir.bootlin.com/linux/v6.6/source/samples/bpf/tcp_dumpstats_kern.c)，在内核定期 dump socket 详情
 
 ```C
 struct {
@@ -981,7 +1121,7 @@ int tracepoint__syscalls__sys_enter_execve(struct trace_event_raw_sys_enter *ctx
 
 	// get the PID
 	u64 id = bpf_get_current_pid_tgid();
-	pid_t pid = (pid_t) id;		// 获取进程 pid
+	pid_t pid = (pid_t) id;		// 注意：取低 32 位为 TID（内核线程 ID），若需用户态 PID（TGID）应 >> 32
 
 	// update the exec metadata to execs map
 
@@ -1066,7 +1206,7 @@ int tracepoint__syscalls__sys_exit_execve(struct trace_event_raw_sys_exit *ctx)
 	bpf_get_current_comm(&event->comm, sizeof(event->comm));
 
 	// submit to perf event
-	// 提交给 ringbuffer
+	// 提交给 perf buffer
 	size_t len = EVENT_SIZE(event);
 	if (len <= sizeof(*event))
 		bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, event,len);
@@ -1142,16 +1282,21 @@ int kprobe_vfs_mkdir(void *ctx)
         return 0;
     }
 
-    data->pid = bpf_get_current_pid_tgid();
+    data->pid = bpf_get_current_pid_tgid() >> 32;
     bpf_perf_event_output(ctx, &perf_map, BPF_F_CURRENT_CPU, data, sizeof(*data));
     return 0;
 }
 ```
 
 
-向比较BPF_MAP_TYPE_PERF_EVENT_ARRAY的代码，在本例中存在一处不一样的代码，struct data_t *data = bpf_map_lookup_elem(&heap, &zero);。
-bpf_map_lookup_elem主要在堆上申请空间，bpf_map_lookup_elem的作用是查找heap映射中键为zero的元素。因为heap是一个BPF_MAP_TYPE_PERCPU_ARRAY类型的映射，所以每个CPU都有一个与键zero关联的元素。这个元素的类型是data_t，它是一个结构体，包含一个u32类型的成员pid。如果成功返回了，那么就说明成功申请了这段内存。接下来，就可以将当前进程的PID作为性能事件的数据发送到perf_map映射中。这样，用户空间程序可以通过读取perf_map映射来获取性能事件数据，并通过读取heap映射来获取每个CPU上的数据。
-这段代码的含义同样也很简单，在vfs_mkdir系统调用的钩子函数中，将当前进程的PID作为性能事件的数据发送到perf_map映射中。同时，使用heap映射来存储每个CPU的数据，以便在不同CPU上进行并发读写操作。用户空间程序可以通过读取perf_map映射来获取性能事件数据，并通过读取heap映射来获取每个CPU上的数据
+对比 `BPF_MAP_TYPE_PERF_EVENT_ARRAY` 的代码，本例的核心区别在于 `struct data_t *data = bpf_map_lookup_elem(&heap, &zero);` 这一行：
+
+-   `heap` 是 `BPF_MAP_TYPE_PERCPU_ARRAY` 类型，`max_entries = 1`，每个 CPU 都有一个与 key `0` 关联的独立 `data_t` 元素
+-   `bpf_map_lookup_elem(&heap, &zero)` 返回**当前 CPU** 的 `data_t` 指针，相当于从 per-CPU "堆" 上获取一块内存
+-   这种模式的目的是**突破 BPF 栈 512 字节的限制**：将较大的临时数据结构放到 PERCPU_ARRAY 中，而非栈上
+-   由于是 per-CPU 的，不同 CPU 上的 BPF 程序并发写入各自的副本，无需加锁
+
+整体流程：从 per-CPU heap 获取内存 → 填充 PID → 通过 `bpf_perf_event_output` 发送到 perf buffer → 用户态读取
 
 ####    BPF_MAP_TYPE_LPM_TRIE 类型的应用
 [`BPF_MAP_TYPE_LPM_TRIE`](https://docs.kernel.org/next/bpf/map_lpm_trie.html)类型的map，是 eBPF 中专门用于最长前缀匹配（Longest Prefix Matching）的数据结构，常用于基于前缀匹配算法的网络层的数据包IP处理。LPM_TRIE 基于前缀树（Trie）实现，允许快速匹配键值的最长公共前缀。例如，在 IPv4 地址匹配中，`192.168.1.0/24`、`192.168.0.0/16`的 CIDR 块会被组织成树状结构，按bit逐层比较以确定最长匹配项
@@ -1207,7 +1352,7 @@ void *lookup(__u32 ipaddr)
 -   尽可能在一个 map 中查询到更多的数据，减少 map 查询次数
 -   尽可能使用 array map，在控制面实现更复杂的逻辑，如分配一个 index，将一些 hash map 查询转换为 array map 查询
 
-##	0x05 MAP 开发实践
+##	0x06 MAP 开发实践
 本小节汇总于 [BPF 数据传递的桥梁：BPF MAP](https://davidlovezoe.club/wordpress/archives/1044) 一文，推荐阅读
 
 ####	MAP 创建
@@ -1441,27 +1586,121 @@ int main(int argc, char **argv)
 
 如果需要从头开始遍历 BPF Map，可以通过传入一个一定不存在的 key 作为 `lookup_key`，然后 `next_key` 会被自动赋值为 BPF Map 中第一个 key，这样通过 `next_key` 可以获取对应的 value，直到 `bpf_map_get_next_key()` 返回为 `-1`，即 `next_key` 没有可以被赋值的了，至此遍历完成
 
-感兴趣的知识点，遍历 `BPF_MAP_TYPE_HASH` 中不停调用 `bpf_map_get_next_key`、`bpf_map_lookup_elem` 生效的过程中，锁的情况是如何实现的（`rcu_read_lock`/`rcu_read_unlock`）？相关内核代码：
+####	Map 并发访问模型（基于内核 6.6）
 
--	[`map_update_elem`](https://github.com/torvalds/linux/blob/master/kernel/bpf/syscall.c#L1611)
--	[`map_delete_elem`](https://github.com/torvalds/linux/blob/master/kernel/bpf/syscall.c#L1669)
--	[`map_get_next_key`](https://github.com/torvalds/linux/blob/master/kernel/bpf/syscall.c#L1725)
--	[`map_lookup_elem`](https://github.com/torvalds/linux/blob/master/kernel/bpf/syscall.c#L1536)
+BPF Map 的并发安全机制是 eBPF 开发中的核心知识点，不同的操作使用不同的保护策略：
 
-##	0x06 perf_event/ringbuf（环形缓冲区队列）
-本小节描述下 perf_event 和 ringbuf 原理介绍和使用
+**读操作（lookup）**：
+-   用户态 `bpf_map_lookup_elem()` 和内核态 `bpf_map_lookup_elem()` helper 都通过 **RCU**（Read-Copy-Update）保护
+-   用户态 syscall 路径：`rcu_read_lock()` → `map->ops->map_lookup_elem()` → `rcu_read_unlock()`
+-   RCU 读侧无锁、无等待，可与写操作并发执行
+
+**写操作（update/delete）**：
+-   Hash Map：使用 **bucket 级别的 `raw_spinlock_t`**，只锁定目标 key 所在的 bucket，不同 bucket 的写操作可并发执行
+-   Array Map：value 是原地更新（in-place），配合 `__sync_fetch_and_add` 等原子操作实现无锁并发写
+-   写操作在 RCU 读锁保护下进行，确保读者不会看到半写的数据
+
+**用户态遍历的安全性**：
+-   `bpf_map_get_next_key()` 每次调用独立加 `rcu_read_lock`，两次调用之间 map 可能被其他 CPU 修改
+-   遍历是**非事务性**的：可能看到遍历开始后新插入的元素，也可能跳过遍历期间被删除的元素
+-   如果遍历期间当前 key 被删除，`bpf_map_get_next_key()` 会返回 map 中第一个 key（而非报错）
+
+相关内核代码（v6.6）：
+
+-	[`map_update_elem`](https://github.com/torvalds/linux/blob/v6.6/kernel/bpf/syscall.c)
+-	[`map_delete_elem`](https://github.com/torvalds/linux/blob/v6.6/kernel/bpf/syscall.c)
+-	[`map_get_next_key`](https://github.com/torvalds/linux/blob/v6.6/kernel/bpf/syscall.c)
+-	[`map_lookup_elem`](https://github.com/torvalds/linux/blob/v6.6/kernel/bpf/syscall.c)
+
+####    Per-CPU 类型的并发访问模型
+
+todo
+
+##	0x07 perf_event/ringbuf（环形缓冲区队列）
+
+本小节描述下 perf_event 和 ringbuf 的核心区别与选型建议，详细的内核实现原理和代码示例可参考 [golang eBPF 开发入门（四）：BPF Map 内核实现](https://pandaychen.github.io/2024/08/18/A-EBPF-STUDY-4/#0x04--%E5%86%8D%E7%9C%8Bperf_event-vs-ringbuf)
 
 ####	BPF_MAP_TYPE_PERF_EVENT_ARRAY VS BPF_MAP_TYPE_RINGBUF
 
+```mermaid
+flowchart LR
+    subgraph PerfBuf ["perf buffer（per-CPU 独立）"]
+        CPU0P["CPU0 ring"]
+        CPU1P["CPU1 ring"]
+        CPUnP["CPUn ring"]
+    end
+    subgraph RingBuf ["ring buffer（共享，5.8+）"]
+        SharedRing["shared MPSC ring\n所有 CPU 共享"]
+    end
+    BPFProg["BPF Program"] -->|"bpf_perf_event_output()"| PerfBuf
+    BPFProg -->|"bpf_ringbuf_output()\nbpf_ringbuf_reserve()+submit()"| RingBuf
+    PerfBuf --> UserP["用户态\n(per-CPU poll)"]
+    RingBuf --> UserR["用户态\n(single poll)"]
+```
 
-##  0x07 MAP 的实现原理
+核心对比：
+
+| 对比项 | perf buffer | ring buffer |
+|--------|-------------|-------------|
+| 引入版本 | 4.4+ | 5.8+ |
+| 缓冲区模型 | per-CPU 独立环形缓冲区 | 所有 CPU 共享的 MPSC 队列 |
+| 内存效率 | 低（每个 CPU 独立预分配，空闲时浪费） | 高（共享缓冲区，弹性利用） |
+| 事件顺序 | 无法保证跨 CPU 顺序 | **全局有序**（事件 A 先于 B 发生，则 A 先被消费） |
+| 数据拷贝 | 2 次（栈/堆 → perf buffer） | 1 次（reserve/submit 直接写入）或 2 次（output） |
+| API | `bpf_perf_event_output()` | `bpf_ringbuf_output()` / `bpf_ringbuf_reserve()` + `bpf_ringbuf_submit()` |
+| 适用场景 | 兼容旧内核 | **新项目首选**，尤其是高吞吐和需要事件有序的场景 |
+
+**选型建议**：
+
+-   内核 >= 5.8 的新项目，**一律使用 ringbuf**
+-   需要动态大小事件数据时，使用 `bpf_ringbuf_output()`（类似 perfbuf 的使用方式）
+-   固定大小事件数据时，优先使用 `bpf_ringbuf_reserve()` + `bpf_ringbuf_submit()`（零拷贝，性能最优）
+-   `ringbuf` 的 `max_entries` 必须是 **2 的幂次方**且**页对齐**（如 `1 << 24` = 16MB）
+-   对于短时进程追踪（fork→exec→exit 跨 CPU 调度）等强依赖事件顺序的场景，perfbuf 会乱序，ringbuf 天然有序
+
+
+##  0x08 MAP 的实现原理
 
 ![map_load_process](https://raw.githubusercontent.com/pandaychen/pandaychen.github.io/master/blog_img/ebpf/map_load_process.png)
 
-##  0x08 总结
+####	Map 创建的 syscall 流程
+
+BPF Map 的创建和操作都通过 `bpf()` 系统调用完成，内核代码位于 [kernel/bpf/syscall.c](https://github.com/torvalds/linux/blob/v6.6/kernel/bpf/syscall.c)。以下是 Map 从创建到使用的完整流程：
+
+```mermaid
+sequenceDiagram
+    participant User as 用户态程序
+    participant Libbpf as libbpf
+    participant Syscall as bpf() 系统调用
+    participant Kernel as 内核 BPF 子系统
+    User->>Libbpf: open + load BPF object
+    Libbpf->>Syscall: BPF_MAP_CREATE(type, key_size,<br/>value_size, max_entries, flags)
+    Syscall->>Kernel: map_create() → find_and_alloc_map()
+    Kernel->>Kernel: ops->map_alloc()<br/>（按 type 分发到具体实现，<br/>如 htab_map_alloc / array_map_alloc）
+    Kernel-->>Syscall: struct bpf_map *
+    Syscall-->>Libbpf: fd（文件描述符）
+    Libbpf-->>User: map fd 可用
+    User->>Syscall: BPF_MAP_UPDATE_ELEM(fd, key, value, flags)
+    Syscall->>Kernel: map_update_elem() → ops->map_update_elem()
+    Kernel-->>Syscall: 0 / -errno
+    User->>Syscall: BPF_MAP_LOOKUP_ELEM(fd, key, value)
+    Syscall->>Kernel: map_lookup_elem() → ops->map_lookup_elem()
+    Kernel-->>Syscall: 0 / -errno + value
+```
+
+关键要点：
+
+-   每种 Map 类型在内核中注册了自己的 `bpf_map_ops` 操作集（如 `htab_map_ops`、`array_map_ops`），`bpf()` syscall 通过 `map->ops->xxx()` 分发到具体实现
+-   Map 创建后返回 fd，用户态通过 fd 引用 Map；BPF 程序加载时内核自动将 map fd 绑定到程序中引用的 map
+-   Map 的生命周期由引用计数管理：当所有持有 fd 的进程关闭、所有引用该 Map 的 BPF 程序卸载、且 Map 未被 pin 时，Map 才会被释放
+-   `BPF_MAP_FREEZE`（内核 5.2+）可将 Map 冻结为只读，冻结后用户态无法再写入，适合配置下发后锁定的场景
+
+更深入的 Hash Map 内核数据结构（`bpf_htab`、`bucket`、`htab_elem`）及 LRU 淘汰机制实现，请参考 [golang eBPF 开发入门（四）](https://pandaychen.github.io/2024/08/18/A-EBPF-STUDY-4/)
+
+##  0x09 总结
 总体来看，`BPF_MAP_TYPE_HASH`、`BPF_MAP_TYPE_ARRAY`、`BPF_MAP_TYPE_RINGBUF` 这个类型基本可以覆盖到大部分内核与用户空间传递数据的需求场景，且能满足高性能的要求
 
-##  0x09    参考
+##  0x0A    参考
 -   [深入了解 ebpf map](https://www.edony.ink/deepinsight-of-ebpf-map/)
 -   [Head First eBPF](https://www.ebpf.top/post/map_internal/)
 -   [BPF 数据传递的桥梁——BPF MAP（一）](https://davidlovezoe.club/wordpress/archives/1044)
