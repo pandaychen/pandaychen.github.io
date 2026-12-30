@@ -11,6 +11,9 @@ tags:
 ---
 
 ##  0x00    前言
+
+>本文代码分析主要基于Linux v5.4.241版本内核源码（`__schedule`函数签名、`trace_sched_switch`参数等）
+
 调度延迟是指一个任务`task_struct`具备运行的条件（进入 CPU 的 runqueue），到真正执行（获得 CPU 的执行权）的这段等待调度的时间。延迟是因为 CPU 还被其他任务占据，而且可能还有其他在 runqueue 中排队的任务（见前文），排队的任务越多，调度延迟就可能越长，所以这也是间接衡量 CPU 负载的一个指标（CPU 负载通过计算各个时刻 runqueue 上的任务数量获得）。常用的CPU调度分析命令如下：
 
 -   `runqlat`：统计CPU运行队列的延迟信息，常用于当CPU资源处于饱和状态时，识别和量化问题的严重性
@@ -20,8 +23,10 @@ tags:
 ####    runqlat
 `runqlat` 常用于分析 Linux 系统的调度性能。`runqlat` 用于测量一个任务在被调度到 CPU 上运行之前在运行队列中等待的时间。这些信息对于识别性能瓶颈和提高 Linux 内核调度算法的整体效率非常有用。`runqlat`提供了直方图统计调度器的runqueue的延时latency，利用对CPU调度器的线程（`task_struct`）唤醒事件和线程上下文切换事件的跟踪来计算线程从唤醒到运行之间的时间间隔。`runqlat`主要追踪两类runqueue latency：
 
--   进程从被加入队列到上下文切换以及开始执行的时间，追踪路径`ttwu_do_wakeup() --> wake_up_new_task() --> finish_task_switch()`
--   进程从被动上下文切换且仍处于可执行状态（仍在runqueue中）开始到它的下一次开始执行的间隔时间，这是从`finish_task_switch()`开始监测
+-   进程从被加入队列到上下文切换以及开始执行的时间。涉及两条独立的唤醒路径：
+	-	1、已有进程唤醒 `try_to_wake_up() -> ttwu_do_wakeup() -> trace_sched_wakeup`；
+	-	2、新进程唤醒 `wake_up_new_task() -> trace_sched_wakeup_new`。最终通过 `__schedule() -> trace_sched_switch -> context_switch` 完成上下文切换
+-   进程从被动上下文切换且仍处于可执行状态（仍在runqueue中，即`prev_state == TASK_RUNNING`）开始，到它的下一次作为`next_pid`获得CPU执行的间隔时间，这是在`sched_switch`中同时监测`prev`和`next`两个角色
 
 ```BASH
 [root@VM-x-x-centos tools]# bpftrace runqlat.bt 
@@ -178,7 +183,7 @@ TIME     COMM             TID           LAT(us) PREV COMM        PREV TID
 ####    tracepoint工作原理
 Tracepoint是静态插桩，会和内核源码一起编译。默认情况下 Tracepoint是关闭的，因此在插桩点，Tracepoint的实际指令为`nop`，即表示什么都不做。在内核运行时，若用户enable某一Tracepoint，Tracepoint处的`nop`指令会被动态改写为跳转指令`jmp`。`jmp`指令会跳转到当前函数的末尾，这里存放了一个数组，记录了当前Tracepoint的回调函数。用户开启Tracepoint时，探针函数也会以RCU的形式注册到这个数组中。当Tracepoint被关闭后，跳转指令再次覆盖为`nop`，同时用户的探针函数被移除
 
-以`sched_process_exec`为例，对应的内核[定义](https://github.com/torvalds/linux/blob/v6.13/include/trace/events/sched.h#L400)如下：
+以`sched_process_exec`为例，对应的内核[定义](https://github.com/torvalds/linux/blob/v5.4.241/include/trace/events/sched.h#L400)如下：
 
 ```cpp
 /*
@@ -242,11 +247,12 @@ static int exec_binprm(struct linux_binprm *bprm)
 
 1、静态跟踪点tracepoint的嵌入
 
-根据上一小节可知，静态跟踪点的入口是在每个要跟踪的位置埋下`trace_xxx`函数，比如`tracepoint:sched:sched_switch`这个tracepoint静态跟踪点对应的hook[位置](https://github.com/torvalds/linux/blob/v6.13/kernel/sched/core.c#L6753)就在CFS的周期性调度核心函数`__schedule`中：
+根据上一小节可知，静态跟踪点的入口是在每个要跟踪的位置埋下`trace_xxx`函数，比如`tracepoint:sched:sched_switch`这个tracepoint静态跟踪点对应的hook[位置](https://github.com/torvalds/linux/blob/v5.4.241/kernel/sched/core.c#L6753)就在CFS的周期性调度核心函数`__schedule`中：
 
 ```cpp
-//https://elixir.bootlin.com/linux/v4.11.6/source/kernel/sched/core.c#L3436
-static void __schedule notrace __schedule(bool preempt){
+https://elixir.bootlin.com/linux/v5.4.241/source/kernel/sched/core.c#L4103
+// 注意：__sched 是 GCC section attribute，将函数放入 .sched.text 段（用于 WCHAN 跳过调度函数）
+static void __sched notrace __schedule(bool preempt){
 	struct task_struct *prev, *next;
     unsigned long *switch_count;
     struct rq_flags rf;
@@ -295,15 +301,16 @@ CFS 的调度过程主要由 `__schedule` 函数完成的，主要步骤如下�
 5.	重新开启当前 CPU 的抢占功能
 
 
-此外，内核源码中`register_trace_sched_switch`在该静态跟踪点上注册了一些钩子函数，每当内核执行到`__schedule`中的[`trace_sched_switch`](https://elixir.bootlin.com/linux/v4.11.6/source/kernel/sched/core.c#L3436)时，就会调用所注册的`xx_probe_xx` 等函数来完成整个静态跟踪过程
+此外，内核源码中`register_trace_sched_switch`在该静态跟踪点上注册了一些钩子函数，每当内核执行到`__schedule`中的[`trace_sched_switch`](https://elixir.bootlin.com/linux/v5.4.241/source/kernel/sched/core.c#L3436)时，就会调用所注册的`xx_probe_xx` 等函数来完成整个静态跟踪过程
 
 2、`trace_sched_switch`，会调用开发者实现的`tracepoint:sched:sched_switch`钩子，相关的内核代码[参考](https://github.com/torvalds/linux/blob/master/kernel/trace/trace_sched_switch.c)
 -	`trace_sched_switch`：记录切换事件，包含 `preempt`（是否抢占）、`prev`（当前任务）、`next`（下一个任务）参数
 -	`context_switch`：执行寄存器保存、堆栈切换（x86 的 `switch_to_asm` 汇编代码）等底层操作
 
-这里的`trace_sched_switch`是宏定义，关联`TRACE_EVENT`，对应的[实现](https://elixir.bootlin.com/linux/v4.11.6/source/include/trace/events/sched.h#L107)如下：
+这里的`trace_sched_switch`是宏定义，关联`TRACE_EVENT`，对应的[实现](https://elixir.bootlin.com/linux/v5.4.241/source/include/trace/events/sched.h#L138)如下：
 
 ```cpp
+//https://elixir.bootlin.com/linux/v5.4.241/source/include/trace/events/sched.h#L138
 TRACE_EVENT(sched_switch,
     TP_PROTO(bool preempt, struct task_struct *prev, struct task_struct *next),	//重要
     TP_ARGS(preempt, prev, next),		//重要
@@ -340,7 +347,7 @@ TRACE_EVENT(sched_switch,
 );
 ```
 
-从上面的代码可以看出，**`TP_STRUCT__entry.prev_state`不直接等于`task_struct->state`，而是来自`__trace_sched_switch_state`的[实现](https://elixir.bootlin.com/linux/v4.11.6/source/include/trace/events/sched.h#L107)**，从这里可以看出
+从上面的代码可以看出，**`TP_STRUCT__entry.prev_state`不直接等于`task_struct->state`，而是来自`__trace_sched_switch_state`的[实现](https://elixir.bootlin.com/linux/v5.4.241/source/include/trace/events/sched.h#L107)**，从这里可以看出
 
 -	`preempt==false`时：返回`p->state`，通常关联Voluntary Switch场景，即进程等待事件主动释放CPU（也有例外）
 -	`preempt==true`时：返回`TASK_RUNNING | TASK_STATE_MAX`，该场景通常为Involuntary Switch，即被切换的进程仍然还在runqueue队列中
@@ -361,7 +368,7 @@ static inline long __trace_sched_switch_state(bool preempt, struct task_struct *
 #endif /* CREATE_TRACE_POINTS */
 ```
 
-基于上述描述，如果采用tracepoint hook即`tracepoint:sched:sched_switch`实现相关功能的话，那么这里使用`prev_state`字段就要严格按照切换场景进行比较了（必然不能直接与`task->struct`的[原子状态字段](https://elixir.bootlin.com/linux/v4.11.6/source/include/linux/sched.h#L68)比较）
+基于上述描述，如果采用tracepoint hook即`tracepoint:sched:sched_switch`实现相关功能的话，那么这里使用`prev_state`字段就要严格按照切换场景进行比较了（必然不能直接与`task->struct`的[原子状态字段](https://elixir.bootlin.com/linux/v5.4.241/source/include/linux/sched.h#L68)比较）
 
 ```BASH
 #tracepoint:sched:sched_switch的参数
@@ -396,12 +403,30 @@ print fmt: "prev_comm=%s prev_pid=%d prev_prio=%d prev_state=%s%s ==> next_comm=
 -	`TASK_ZOMBIE`：僵死状态，进程虽然已经终止，但由于某种原因，父进程还没有执行`wait()`系统调用，终止进程的信息也还没有回收。顾名思义，处于该状态的进程就是死进程，这种进程实际上是系统中的垃圾，必须进行相应处理以释放其占用的资源
 -	`TASK_STOPPED`：暂停状态，此时的进程暂时停止运行来接受某种特殊处理。通常当进程接收到`SIGSTOP`、`SIGTSTP`、`SIGTTIN`或 `SIGTTOU`信号后就处于这种状态
 
-结合前一章节末的图来看，Sleep对应于等待状态，而Wait与Run对应于`TASK_RUNNING`可运行状态，状态可能的切换路径如下：
+结合前一章节末的图来看，Sleep对应于等待状态（`TASK_INTERRUPTIBLE`/`TASK_UNINTERRUPTIBLE`），而Wait（Runnable）与Run对应于`TASK_RUNNING`可运行状态（在runqueue中等待或正在执行），状态可能的切换路径如下：
 
--	Run->Sleep：任务（正在占用CPU）因等待 event 进入休眠态，发生了Voluntary Switch（自愿切换，都没法进一步执行了就别占用CPU资源了），关联hook点为`sched_switch`
--	Run->Wait：任务因 Involuntary Switch（非自愿切换，如CFS中因runtime权重较低让出CPU） 让出 CPU，关联hook点为`sched_switch`
--	Wait->Run：任务被调度切换获取到CPU，准备运行，关联hook点为`sched_wakeup`
--	Sleep->Wait：任务等待到相应的资源就绪，可以开始调度流程，关联hook为`sched_switch`
+-	Run->Sleep：任务（正在占用CPU）因等待 event 进入休眠态，发生了Voluntary Switch（自愿切换，都没法进一步执行了就别占用CPU资源了），关联hook点为`sched_switch`（prev，且`prev_state != TASK_RUNNING`）
+-	Run->Wait（Runnable）：任务因 Involuntary Switch（非自愿切换，如CFS中因vruntime处于劣势让出CPU时） 让出 CPU，但仍在runqueue中，关联hook点为`sched_switch`（prev，且`prev_state == TASK_RUNNING`）
+-	Sleep->Wait（Runnable）：任务等待到相应的资源就绪（如I/O完成、锁释放），被唤醒后加入runqueue等待调度，关联hook为`sched_wakeup`/`sched_wakeup_new`
+-	Wait（Runnable）->Run：任务在runqueue中等待后被调度器选中，获取到CPU开始执行，关联hook点为`sched_switch`（作为next_pid获得CPU）
+
+进程状态切换与tracepoint hook的对应关系如下：
+
+```mermaid
+stateDiagram-v2
+    state "Sleep（休眠态）" as Sleep
+    state "Wait / Runnable（在runqueue中等待）" as Wait
+    state "Run（占用CPU运行）" as Run
+
+    Run --> Sleep : sched_switch\n（prev, prev_state != TASK_RUNNING）\nVoluntary Switch
+    Run --> Wait : sched_switch\n（prev, prev_state == TASK_RUNNING）\nInvoluntary Switch
+    Sleep --> Wait : sched_wakeup /\nsched_wakeup_new\n资源就绪被唤醒
+    Wait --> Run : sched_switch\n（作为 next_pid 获得CPU）
+
+    note right of Wait : 进程在runqueue中\n等待CPU调度\nTASK_RUNNING状态
+    note right of Sleep : TASK_INTERRUPTIBLE\nTASK_UNINTERRUPTIBLE
+    note left of Run : 正在CPU上执行\n由current指向
+```
 
 这里的切换及调度场景其实也适用于容器场景：
 
@@ -417,14 +442,14 @@ print fmt: "prev_comm=%s prev_pid=%d prev_prio=%d prev_state=%s%s ==> next_comm=
 
 ####	tracepoint的详细解读
 
-1、`tracepoint:sched:sched_wakeup` 的触发场景，此跟踪点用于记录已存在的任务被唤醒并加入运行队列的事件，该跟踪点位于 `try_to_wake_up()` [函数](https://elixir.bootlin.com/linux/v4.11.6/source/kernel/sched/core.c#L1964)中，最终通过 `trace_sched_wakeup(p)` [触发](https://elixir.bootlin.com/linux/v4.11.6/source/kernel/sched/core.c#L1652)，调用路径为`try_to_wake_up->ttwu_queue->ttwu_do_activate->ttwu_do_wakeup->trace_sched_wakeup(p)`
+1、`tracepoint:sched:sched_wakeup` 的触发场景，此跟踪点用于记录已存在的任务被唤醒并加入运行队列的事件，该跟踪点位于 `try_to_wake_up()` [函数](https://elixir.bootlin.com/linux/v5.4.241/source/kernel/sched/core.c#L1964)中，最终通过 `trace_sched_wakeup(p)` [触发](https://elixir.bootlin.com/linux/v5.4.241/source/kernel/sched/core.c#L1652)，调用路径为`try_to_wake_up->ttwu_queue->ttwu_do_activate->ttwu_do_wakeup->trace_sched_wakeup(p)`
 
 -	中断或事件唤醒：当任务因等待资源（如 I/O 完成、锁释放、信号量可用等）而处于阻塞状态时，资源就绪后内核调度器通过 `try_to_wake_up()` 唤醒任务
 -	定时器到期：任务因定时器到期（如 nanosleep 超时）被重新调度
 -	抢占恢复：若任务被高优先级任务抢占，当高优先级任务释放 CPU 时，原任务可能被重新唤醒
 -	软中断唤醒：例如网络数据包处理完成后，通过软中断唤醒等待的进程
 
-2、`tracepoint:sched:sched_wakeup_new`的触发场景，此跟踪点专用于新创建的任务首次被加入运行队列，该跟踪点位于 `wake_up_new_task()` 函数中，通过 `trace_sched_wakeup_new(p)` [触发](https://elixir.bootlin.com/linux/v4.11.6/source/kernel/sched/core.c#L2560)，调用路径为`_do_fork->wake_up_new_task->trace_sched_wakeup_new(p)`
+2、`tracepoint:sched:sched_wakeup_new`的触发场景，此跟踪点专用于新创建的任务首次被加入运行队列，该跟踪点位于 `wake_up_new_task()` 函数中，通过 `trace_sched_wakeup_new(p)` [触发](https://elixir.bootlin.com/linux/v5.4.241/source/kernel/sched/core.c#L2560)，调用路径为`_do_fork->wake_up_new_task->trace_sched_wakeup_new(p)`
 
 -	进程/线程创建：通过 `fork()`/`clone()` 创建新进程/线程后，内核调用 `wake_up_new_task()` 将其加入调度队列
 -	exec 系列调用：执行新程序（如 `execve()`）时，新任务在初始化完成后立即加入运行队列
@@ -460,6 +485,37 @@ __schedule() --> trace_sched_switch --> tracepoint:sched:sched_switch
 1.	任务因等待 event 进入休眠态（Voluntary Switch），那调度延迟就是从被唤醒（`wakeup`/`wakeup_new` 的时间点），到获得 CPU （任务切换时的 `next_pid`）的间隔
 2.	任务因 Involuntary Switch 让出 CPU（任务切换时作为 `prev_pid`），到再次获得 CPU（之后的某次任务切换时作为`next_pid`）所经历的时间。在这期间，任务始终在 runqueue 上，始终是 runnable 的状态，所以需要判断`prev_state` 是否为 `TASK_RUNNING`
 
+
+runqlat的整体数据流如下图所示：
+
+```mermaid
+flowchart TD
+    subgraph wakeup_hooks [唤醒事件：记录入队时间戳]
+        A1["sched_wakeup\n已有进程被唤醒"] --> E["trace_enqueue(tgid, pid)\nstart[pid] = bpf_ktime_get_ns()"]
+        A2["sched_wakeup_new\n新进程首次调度"] --> E
+    end
+
+    subgraph switch_hook ["sched_switch：处理上下文切换"]
+        B1["prev_state == TASK_RUNNING ?\n（Involuntary Switch）"]
+        B1 -->|Yes| E2["trace_enqueue(prev)\n重新记录prev的入队时间"]
+        B1 -->|No| Skip["prev进入睡眠态\n等待下次wakeup"]
+
+        B2["计算next的调度延迟"]
+        B2 --> C1["tsp = start[next_pid]"]
+        C1 --> C2["delta = now - tsp"]
+        C2 --> C3["slot = log2(delta)"]
+        C3 --> C4["hists[hkey].slots[slot]++\n更新直方图"]
+        C4 --> C5["delete start[next_pid]"]
+    end
+
+    subgraph userspace [用户态]
+        D1["bpf_map_lookup_elem\n读取hists MAP"] --> D2["print_log2_hist()\n打印对数直方图"]
+    end
+
+    E --> B1
+    B1 --> B2
+    C4 --> D1
+```
 
 下面以bcc的[实现](https://github.com/iovisor/bcc/blob/master/libbpf-tools/runqlat.bpf.c)源码进行分析
 ####	MAP定义
@@ -667,6 +723,14 @@ cleanup:
 ####	一些细节
 1、如果将`start`这个MAP实现换为`BPF_MAP_TYPE_PERCPU_HASH`，其他代码不修改，那么还可以得到正确的结果吗？
 
+**答案是不能**。`BPF_MAP_TYPE_PERCPU_HASH`为每个CPU维护独立的hash table副本，而进程调度存在**跨CPU迁移**的场景：
+
+-	进程可能在CPU-A上被唤醒（`sched_wakeup`在CPU-A触发，时间戳写入CPU-A的per-cpu hash slot）
+-	但由于负载均衡，该进程随后在CPU-B上被调度执行（`sched_switch`在CPU-B触发，尝试从CPU-B的per-cpu hash slot查找时间戳）
+-	CPU-B的per-cpu slot中并没有该进程的记录，查找失败，导致延迟数据丢失
+
+CFS调度器的负载均衡机制（`load_balance()`）会将task从负载较高的CPU迁移到负载较低的CPU，因此`start` MAP必须使用全局共享的`BPF_MAP_TYPE_HASH`，确保所有CPU都能正确读写同一份时间戳数据
+
 2、获取pid_namespace的方法，基础概念可参考[Linux 内核之旅（一）：进程](https://pandaychen.github.io/2024/10/02/A-LINUX-KERNEL-TRAVEL-1/#pid_namespace进程命名空间)
 
 ```cpp
@@ -686,8 +750,8 @@ static unsigned int pid_namespace(struct task_struct *task)
 	// 获取upid
 	bpf_core_read(&upid, sizeof(upid), &pid->numbers[level]);
 	//ns.inum
-	//ns为struct pid_namespace的ns_common成员，变量名，参考https://elixir.bootlin.com/linux/v4.11.6/source/include/linux/pid_namespace.h#L54
-	//inum为struct ns_common的成员，参考https://elixir.bootlin.com/linux/v4.11.6/source/include/linux/ns_common.h#L9
+	//ns为struct pid_namespace的ns_common成员，变量名，参考https://elixir.bootlin.com/linux/v5.4.241/source/include/linux/pid_namespace.h#L54
+	//inum为struct ns_common的成员，参考https://elixir.bootlin.com/linux/v5.4.241/source/include/linux/ns_common.h#L9
 	inum = BPF_CORE_READ(upid.ns, ns.inum); // 命名空间 ID
 
 	return inum;
@@ -721,7 +785,133 @@ static __always_inline __s64 get_task_state(void *task)
 ##	0x03	runqlen 实现分析
 [实现](https://github.com/iovisor/bcc/blob/master/libbpf-tools/runqlen.bpf.c)
 
-runqlen主要采用了`SEC("perf_event")`采样机制来获取CPU的运行队列长度
+与`runqlat`/`runqslower`通过tracepoint跟踪调度器事件不同，`runqlen`采用了完全不同的技术路线，即基于`SEC("perf_event")`的**定时采样**机制来获取CPU运行队列长度。这种方式的开销极低（**默认`99Hz`采样频率**），适合长时间在线监控
+
+####	SEC("perf_event") 机制详解
+
+`SEC("perf_event")`对应的BPF程序类型为`BPF_PROG_TYPE_PERF_EVENT`（Linux v4.9+引入）。与tracepoint/kprobe等挂载到内核函数的程序类型不同，`BPF_PROG_TYPE_PERF_EVENT`是挂载到**perf硬件/软件事件**上的，每次perf event触发时执行BPF程序。其核心工作机制如下：
+
+1. 用户态通过`perf_event_open()`系统调用创建一个perf事件（可以是硬件PMU事件或软件事件）
+2. 将BPF程序attach到该perf事件的fd上
+3. 内核在每次perf事件触发时（如CPU时钟中断），自动执行关联的BPF程序
+4. BPF程序的上下文为`struct bpf_perf_event_data`，包含CPU寄存器状态和采样周期等信息
+
+```mermaid
+sequenceDiagram
+    participant UserSpace as 用户态程序
+    participant Kernel as 内核 perf 子系统
+    participant BPF as BPF程序 do_sample
+    participant CFS as CFS调度器
+
+    UserSpace->>Kernel: perf_event_open(PERF_TYPE_SOFTWARE, CPU_CLOCK, 99Hz, cpu_i)
+    Kernel-->>UserSpace: 返回 perf_event fd
+    UserSpace->>Kernel: bpf_program__attach_perf_event(prog, fd)
+    Note over UserSpace,Kernel: 对每个在线CPU重复上述步骤
+
+    loop 每次CPU时钟中断触发（约99Hz）
+        Kernel->>BPF: 触发 do_sample(ctx)
+        BPF->>CFS: bpf_get_current_task() 获取当前task
+        BPF->>CFS: BPF_CORE_READ(task, se.cfs_rq) 读取CFS队列
+        CFS-->>BPF: 返回 nr_running/nr_queued
+        BPF->>BPF: slot = nr_running - 1（减去当前运行任务）
+        BPF->>BPF: 更新 hists[cpu].slots[slot]
+    end
+
+    UserSpace->>BPF: 定时读取 hists BSS 数据
+    UserSpace->>UserSpace: 打印直方图
+```
+
+####	用户态：perf_event_open配置与attach
+
+runqlen用户态的核心在[`open_and_attach_perf_event`](https://github.com/iovisor/bcc/blob/master/libbpf-tools/runqlen.c)函数中，该函数为**每个在线CPU**创建一个独立的perf event并attach BPF程序：
+
+```cpp
+static int open_and_attach_perf_event(int freq, struct bpf_program *prog,
+	struct bpf_link *links[])
+{
+	struct perf_event_attr attr = {
+		.type = PERF_TYPE_SOFTWARE,       // 软件事件类型（非硬件PMU）
+		.freq = 1,                        // 启用频率模式（而非每N个事件触发一次）
+		.sample_period = freq,            // 采样频率（默认99Hz）
+		.config = PERF_COUNT_SW_CPU_CLOCK,// 基于CPU时钟事件
+	};
+	int i, fd;
+
+	for (i = 0; i < nr_cpus; i++) {
+		// pid=-1表示监控所有进程，cpu=i表示绑定到第i个CPU
+		fd = syscall(__NR_perf_event_open, &attr, -1, i, -1, 0);
+		if (fd < 0) {
+			if (errno == ENODEV)     // 忽略离线CPU
+				continue;
+			fprintf(stderr, "failed to init perf sampling: %s\n",
+				strerror(errno));
+			return -1;
+		}
+		// 将BPF程序attach到perf event fd
+		links[i] = bpf_program__attach_perf_event(prog, fd);
+		if (!links[i]) {
+			fprintf(stderr, "failed to attach perf event on cpu: %d\n", i);
+			close(fd);
+			return -1;
+		}
+	}
+	return 0;
+}
+```
+
+几个关键参数说明：
+-	`PERF_TYPE_SOFTWARE` + `PERF_COUNT_SW_CPU_CLOCK`：使用软件模拟的CPU时钟事件，不依赖硬件PMU，兼容性好
+-	`.freq = 1`：启用频率模式，表示`sample_period`字段的含义是「每秒触发多少次」而非「每多少个事件触发一次」
+-	默认采样频率为`99Hz`而非`100Hz`：这是为了避免与系统定时器（通常是`100`/`250`/`1000` Hz）产生**锁步效应**（lock-step），即采样点总是落在定时器中断的固定偏移处，导致采样偏差
+-	`pid=-1, cpu=i`：表示在第`i`个CPU上监控所有进程，这保证了每个CPU都有独立的采样点
+
+在main函数中的调用流程：
+
+```cpp
+// 1. 加载BPF对象并设置过滤参数
+obj->rodata->targ_per_cpu = env.per_cpu;
+obj->rodata->targ_host = env.host;
+err = runqlen_bpf__load(obj);
+
+// 2. 创建perf event并attach BPF程序
+err = open_and_attach_perf_event(env.freq, obj->progs.do_sample, links);
+
+// 3. 周期性读取BSS中的hists数据并打印
+while (1) {
+    sleep(env.interval);
+    if (env.runqocc)
+        print_runq_occupancy(obj->bss);    // 打印队列占用率
+    else
+        print_linear_hists(obj->bss);      // 打印线性直方图
+}
+```
+
+####	数据结构定义
+
+runqlen的数据结构定义在[`runqlen.h`](https://github.com/iovisor/bcc/blob/master/libbpf-tools/runqlen.h)中：
+
+```cpp
+#define MAX_CPU_NR	256
+#define MAX_SLOTS	32
+
+struct hist {
+	__u32 slots[MAX_SLOTS];
+};
+```
+
+内核态的全局变量定义：
+
+```cpp
+const volatile bool targ_per_cpu = false;
+const volatile bool targ_host = false;
+
+// 直方图数组：targ_per_cpu模式下每个CPU一个hist，否则所有CPU共用hists[0]
+struct hist hists[MAX_CPU_NR] = {};
+```
+
+注意这里`hists`是一个全局BSS数组（非BPF MAP），用户态可以通过`obj->bss->hists`直接内存映射访问（需要Linux 5.7+支持`BPF_MAP_TYPE_ARRAY` mmap），无需`bpf_map_lookup_elem`
+
+####	内核态：采样逻辑分析
 
 ```cpp
 //关联perf_event事件类型
@@ -734,12 +924,15 @@ int do_sample(struct bpf_perf_event_data *ctx)
 
 	task = (void*)bpf_get_current_task();
 	if (targ_host)
+		// host模式：读取整个CPU runqueue的nr_running（包含所有调度类）
 		slot = BPF_CORE_READ(task, se.cfs_rq, rq, nr_running);
 	else
+		// 默认模式：仅读取当前CFS运行队列的nr_running/nr_queued
 		slot = cfs_rq_get_nr_running_or_nr_queued(BPF_CORE_READ(task, se.cfs_rq));
 	/*
-	 * Calculate run queue length by subtracting the currently running task,
-	 * if present. len 0 == idle, len 1 == one running task.
+	 * nr_running/nr_queued 包含了当前正在执行的任务，而runqlen统计的是
+	 * "等待中"的任务数量，因此需要减去当前正在运行的那个任务。
+	 * 减去之后：slot=0 表示CPU空闲，slot=1 表示有一个任务在运行但队列无等待者
 	 */
 	if (slot > 0)
 		slot--;
@@ -757,15 +950,66 @@ int do_sample(struct bpf_perf_event_data *ctx)
 	if (slot >= MAX_SLOTS)
 		slot = MAX_SLOTS - 1;
 	if (targ_per_cpu)
+		// per-CPU模式：每个CPU写自己的hist，不存在并发竞争，直接递增
 		hist->slots[slot]++;
 	else
+		// 全局模式：所有CPU写入hists[0]，需要原子操作避免竞争
 		__sync_fetch_and_add(&hist->slots[slot], 1);
 	return 0;
 }
 ```
 
-##	0x04	runslower 实现分析
-[实现](https://github.com/iovisor/bcc/blob/master/libbpf-tools/runqslower.bpf.c)，和runqlat实现思路一样，不同点在于在`handle_switch`方法中，计算出调度延迟超限会通过`BPF_MAP_TYPE_PERF_EVENT_ARRAY`输出事件到用户态
+####	targ_host与默认模式的区别
+
+两种模式读取的队列长度含义不同：
+
+-	**`targ_host=true`（`-H`选项）**：通过 `task->se.cfs_rq->rq->nr_running` 路径，读取的是整个CPU runqueue（`struct rq`）的`nr_running`，这包含了该CPU上**所有调度类**（CFS/RT/DL等）的可运行任务总数
+-	**`targ_host=false`（默认）**：通过 `task->se.cfs_rq->nr_running` 路径，读取的是当前任务所在的**CFS运行队列**（`struct cfs_rq`）的`nr_running`，在容器（cgroup）场景下，这仅反映当前cgroup内的CFS队列长度，不包含其他cgroup或其他调度类的任务
+
+因此在容器环境中，默认模式更能精确反映容器内的调度压力
+
+####	CO-RE兼容：cfs_rq字段重命名
+
+内核v6.14版本将`struct cfs_rq`的`nr_running`字段重命名为`nr_queued`，BCC实现通过CO-RE字段探测实现跨版本兼容：
+
+```cpp
+struct cfs_rq___pre_v614 {
+	unsigned int nr_running;
+};
+
+//core
+static __always_inline __u8 cfs_rq_get_nr_running_or_nr_queued(void *cfs_rq)
+{
+	if (bpf_core_field_exists(struct cfs_rq___pre_v614, nr_running))
+		return BPF_CORE_READ((struct cfs_rq___pre_v614 *)cfs_rq, nr_running);
+	return BPF_CORE_READ((struct cfs_rq *)cfs_rq, nr_queued);
+}
+```
+
+这里利用了`bpf_core_field_exists`在BPF加载时检查目标内核的BTF信息，判断字段名是`nr_running`还是`nr_queued`，从而选择正确的读取路径。这是CO-RE（Compile Once - Run Everywhere）跨内核可移植性的典型应用
+
+##	0x04	runqslower 实现分析
+[实现](https://github.com/iovisor/bcc/blob/master/libbpf-tools/runqslower.bpf.c)，和runqlat实现思路一样（同样使用`sched_wakeup`/`sched_wakeup_new`/`sched_switch`三个hook），核心区别在于：runqlat将所有延迟汇总到直方图中做统计分析，而runqslower是**实时事件驱动**的，仅当调度延迟超过阈值时，通过`BPF_MAP_TYPE_PERF_EVENT_ARRAY`将单条事件即时输出到用户态
+
+####	BPF_MAP_TYPE_PERF_EVENT_ARRAY事件输出机制
+
+`BPF_MAP_TYPE_PERF_EVENT_ARRAY`是BPF程序向用户态传递**实时事件**的标准机制（适用于内核5.8以下不支持ring buffer的场景），其工作流程为：
+
+1. 用户态为每个CPU创建一个`perf_event`（类型为`PERF_TYPE_SOFTWARE`，config为`PERF_COUNT_SW_BPF_OUTPUT`），并通过`bpf_map_update_elem`将fd写入map的对应CPU slot
+2. 内核态BPF程序通过`bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, &event, sizeof(event))`将事件数据写入当前CPU对应的perf ring buffer
+3. 用户态通过`perf_buffer__poll()`或`epoll`机制从各CPU的ring buffer中读取事件
+
+runqslower的events MAP定义如下：
+
+```cpp
+struct {
+	__uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
+	__uint(key_size, sizeof(u32));      // key为CPU编号
+	__uint(value_size, sizeof(u32));    // value为perf_event fd
+} events SEC(".maps");
+```
+
+####	核心逻辑
 
 ```cpp
 static int handle_switch(void *ctx, struct task_struct *prev, struct task_struct *next)
@@ -790,6 +1034,7 @@ static int handle_switch(void *ctx, struct task_struct *prev, struct task_struct
 	bpf_probe_read_kernel_str(&event.prev_task, sizeof(event.prev_task), prev->comm);
 
 	/* output */
+	// BPF_F_CURRENT_CPU：写入当前CPU对应的perf ring buffer
 	bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU,
 			      &event, sizeof(event));
 
@@ -798,11 +1043,20 @@ static int handle_switch(void *ctx, struct task_struct *prev, struct task_struct
 }
 ```
 
+与runqlat的`handle_switch`实现对比，runqslower多了以下逻辑：
+- 阈值过滤：`delta_us <= min_us`时直接返回，仅上报超限事件
+- 记录prev信息：`event.prev_pid`和`event.prev_task`记录了前一个占用CPU的任务，方便定位「是谁导致了调度延迟」
+- 实时输出：通过`bpf_perf_event_output`即时推送到用户态，而非累积到直方图
+
 ##  0x05  参考
 -   [透过Tracepoint理解内核 - 调度器框架和性能](https://zhuanlan.zhihu.com/p/143320517)
 -   [runqslower实现：kernel](https://github.com/torvalds/linux/blob/master/tools/bpf/runqslower/runqslower.bpf.c)
 -   [runqslower实现：bcc](https://github.com/iovisor/bcc/blob/master/libbpf-tools/runqslower.bpf.c)
+-   [runqlen实现：bcc](https://github.com/iovisor/bcc/blob/master/libbpf-tools/runqlen.bpf.c)
+-   [runqlat实现：bcc](https://github.com/iovisor/bcc/blob/master/libbpf-tools/runqlat.bpf.c)
 -   [Helper function bpf_task_storage_get](https://docs.ebpf.io/linux/helper-function/bpf_task_storage_get/)
+-   [BPF_PROG_TYPE_PERF_EVENT 程序类型](https://docs.ebpf.io/linux/program-type/BPF_PROG_TYPE_PERF_EVENT/)
 -   [高性能：7-可用于CPU分析的BPF工具【bpf performance tools读书笔记】](https://cloud.tencent.com/developer/article/1595327)
 -	[Linux 调度 - 切换类型的划分](https://zhuanlan.zhihu.com/p/402423877)
 -	[Noisy Neighbor Detection with eBPF](https://netflixtechblog.com/noisy-neighbor-detection-with-ebpf-64b1f4b3bbdd)
+-	[core_fixes.bpf.h - CO-RE跨内核兼容](https://github.com/iovisor/bcc/blob/master/libbpf-tools/core_fixes.bpf.h)
